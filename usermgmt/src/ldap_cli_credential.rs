@@ -3,7 +3,7 @@ use usermgmt_lib::{config::MgmtConfig, ldap::LdapCredential, prelude::AppResult}
 
 use crate::cli_user_input;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LdapCliCredential {
     default_username: Option<String>,
     username: OnceCell<String>,
@@ -11,12 +11,20 @@ pub struct LdapCliCredential {
 }
 
 impl LdapCliCredential {
-    pub fn new(conf: &MgmtConfig) -> Self {
-        let default_username = conf.ldap_default_user.to_owned();
+    pub fn new(conf: &MgmtConfig, password: Option<String>) -> Self {
+        let mut default_username = conf.ldap_default_user.clone();
+        let username = if password.is_some() {
+            default_username
+                .take()
+                .map(OnceCell::with_value)
+                .unwrap_or_default()
+        } else {
+            OnceCell::new()
+        };
         Self {
             default_username,
-            username: Default::default(),
-            password: Default::default(),
+            username,
+            password: password.map(OnceCell::with_value).unwrap_or_default(),
         }
     }
 }

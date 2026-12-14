@@ -36,6 +36,14 @@ pub enum EntitiesAndSshAgent {
     Many(Agent, Vec<PublicKey>),
 }
 
+/// Validate an argument before enclosing it in single quotes in a remote command.
+pub(crate) fn validate_argument(value: &str) -> AppResult {
+    if value.is_empty() || value.contains(['\'', '\n', '\r', '\0']) {
+        anyhow::bail!("Invalid argument for remote command");
+    }
+    Ok(())
+}
+
 /// Executes given command `cmd` on remote machine over ssh
 ///
 /// # Errors

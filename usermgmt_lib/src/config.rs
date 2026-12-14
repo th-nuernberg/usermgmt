@@ -41,6 +41,9 @@ pub struct MgmtConfig {
     pub ldap_add_created_at: bool,
     pub home_host: String,
     pub nfs_host: Vec<String>,
+    /// Optional quota target names in the same order as nfs_host.
+    #[serde(default)]
+    pub nfs_names: Vec<String>,
     pub head_node: String,
     pub quota_softlimit: String,
     pub quota_hardlimit: String,
@@ -122,6 +125,7 @@ impl Default for MgmtConfig {
             ldap_bind_org_unit: None,
             home_host: "localhost".to_string(),
             nfs_host: vec!["localhost".to_string()],
+            nfs_names: Vec::new(),
             quota_softlimit: "200G".to_string(),
             quota_hardlimit: "220G".to_string(),
             quota_nfs_softlimit: vec!["200G".to_string()],

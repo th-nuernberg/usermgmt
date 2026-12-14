@@ -1,7 +1,7 @@
 use crate::prelude::*;
 
 use std::io::Read;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use once_cell::unsync::OnceCell;
@@ -75,6 +75,9 @@ where
         channel
             .read_to_string(&mut output)
             .context("Could not read output of executed command over SSH channel")?;
+        channel
+            .wait_close()
+            .context("SSH channel closed before the command completed")?;
         let exit_status = channel
             .exit_status()
             .context("Could not retrieve exit code of executed command over SSH")?;
@@ -82,135 +85,84 @@ where
         Ok((output, exit_status))
     }
 
+    pub(crate) fn exec_sudo(&self, cmd: &str) -> AppResult<(i32, String)> {
+        let (status, output) = ssh::run_remote_command(self, &format!("sudo -n -- {cmd} 2>&1"))?;
+        if status != 0 && output.trim_start().starts_with("sudo:") {
+            bail!("sudo failed on {}: {}", self.endpoint, output.trim());
+        }
+        Ok((status, output))
+    }
+
     pub fn establish_connection(&self) -> AppResult<Session> {
         info!("Connecting to host {}", self.endpoint);
 
         let mut sess = Session::new().context("Unable to build SSH session")?;
         let timeout = constants::SSH_TIME_OUT_MILL_SECS;
-        let socket_addr: String = format!("{}:{}", self.endpoint, self.port);
-        let socket_addr: SocketAddr = socket_addr
-            .parse()
-            .with_context(|| format!("Socket address is not valid: {}", socket_addr))?;
+        let endpoint = format!("{}:{}", self.endpoint, self.port);
+        let addresses = endpoint
+            .to_socket_addrs()
+            .with_context(|| format!("Unable to resolve SSH host {endpoint}"))?;
         sess.set_timeout(timeout);
 
-        {
-            let tcp =
-                TcpStream::connect_timeout(&socket_addr, Duration::from_millis(timeout as u64))
-                    .with_context(|| {
-                        format!(
-                            "Unable to connect over tcp to endpoint {} via port {}",
-                            self.endpoint, self.port
-                        )
-                    })?;
-            sess.set_tcp_stream(tcp);
+        let mut connection = Err(anyhow!("No addresses for SSH host {endpoint}"));
+        for address in addresses {
+            connection =
+                TcpStream::connect_timeout(&address, Duration::from_millis(timeout.into()))
+                    .with_context(|| format!("Unable to connect to {endpoint} ({address})"));
+            if connection.is_ok() {
+                break;
+            }
         }
+        sess.set_tcp_stream(connection?);
 
         sess.handshake()
             .context("Unable to perform SSH handshake")?;
 
-        auth(self, &mut sess, &self.credentials)?;
-
-        return Ok(sess);
-
-        fn simple_password_auth<T>(
-            session: &mut Session,
-            session_connection: &SshConnection<T>,
-            username: &str,
-        ) -> AppResult
-        where
-            T: SshCredentials,
-        {
-            let password = session_connection.password()?;
-            session
-                .userauth_password(username, password)
-                .context("Authentication has failed with provided username/password.")?;
-            Ok(())
+        let username = self.username()?;
+        if self.ssh_agent {
+            match try_authenticate_via_ssh_agent(&mut sess, &self.credentials, username) {
+                Ok(()) => return Ok(sess),
+                Err(err) => warn!("SSH agent authentication failed for {username}: {err}"),
+            }
         }
 
-        fn direct_key_path_auth<T>(
-            session: &mut Session,
-            session_connection: &SshConnection<T>,
-            credentials: &impl SshCredentials,
-        ) -> AppResult
-        where
-            T: SshCredentials,
+        if let Some(pair) = self.credentials.ssh_paths_pair_key() {
+            let public = pair.pub_key().is_file().then_some(pair.pub_key());
+            let try_key = |passphrase| {
+                sess.userauth_pubkey_file(username, public, pair.private_key(), passphrase)
+            };
+            let mut result = try_key(None);
+            // libssh2 reports local signing/decryption failures as PUBLICKEY_UNVERIFIED
+            // or KEYFILE_AUTH_FAILED. A rejected public key needs no passphrase.
+            if let Err(err) = &result {
+                if matches!(err.code(), ssh2::ErrorCode::Session(-19 | -48))
+                    && pair.private_key().is_file()
+                {
+                    let passphrase = self.credentials.key_passphrase()?;
+                    if !passphrase.is_empty() {
+                        result = try_key(Some(passphrase));
+                    }
+                }
+            }
+            match result {
+                Ok(()) => return Ok(sess),
+                Err(err) => warn!("SSH key authentication failed for {username}: {err}"),
+            }
+        }
+
+        if !sess
+            .auth_methods(username)?
+            .split(',')
+            .any(|method| method == "password")
         {
-            info!("Trying to authenticate over SSH by using key pair");
-            let username = credentials.username()?;
-            let password = session_connection.password()?;
-            let pair = credentials
-                .ssh_paths_pair_key()
-                .ok_or_else(|| anyhow!("No key pair provided"))?;
-            let (public, private) = (pair.pub_key(), pair.private_key());
-            info!(
-                "SSH key pair at ({:?}) and ({:?}) is used for authentication",
-                public, private
+            bail!(
+                "No usable SSH key for {username}@{} and password login is disabled",
+                self.endpoint
             );
-            session.userauth_pubkey_file(username, Some(public), private, Some(password))?;
-            Ok(())
         }
-
-        /// Conducts the authentication on the session.
-        /// It tries to first authenticate via ssh agent if allowed in the configuration.
-        /// After a failed ssh agent authentication or without it,
-        /// a simple username and password authentication is done as an alternative
-        ///
-        /// # Errors
-        ///
-        /// If none of authentication methods succeeded, ssh agent and password
-        /// authentication.
-        ///
-        fn auth<T>(
-            connection: &SshConnection<T>,
-            session: &mut Session,
-            cred: &impl SshCredentials,
-        ) -> AppResult
-        where
-            T: SshCredentials,
-        {
-            let username = cred.username()?;
-            if connection.ssh_agent {
-                match try_authenticate_via_ssh_agent(session, &connection.credentials, username) {
-                    Ok(_) => {
-                        info!(
-                            "Authentication via SSH agent succeeded with username {}",
-                            username
-                        );
-                    }
-                    Err(agent_error) => {
-                        warn!(
-                            "Authentication via SSH agent failed with username ({}).
-                                \n Details: {}",
-                            username, agent_error
-                        );
-                        pub_key_file_or_simple_auth(connection, session, cred)?;
-                    }
-                }
-            } else {
-                pub_key_file_or_simple_auth(connection, session, cred)?;
-            }
-
-            return Ok(());
-
-            fn pub_key_file_or_simple_auth<T>(
-                connection: &SshConnection<T>,
-                session: &mut Session,
-                cred: &impl SshCredentials,
-            ) -> AppResult
-            where
-                T: SshCredentials,
-            {
-                let username = cred.username()?;
-                if let Err(error) = direct_key_path_auth(session, connection, cred) {
-                    warn!(
-                        "Could not connect over SSH via key file's path\n Details: {}",
-                        error
-                    );
-                    simple_password_auth(session, connection, username)?;
-                }
-                Ok(())
-            }
-        }
+        sess.userauth_password(username, self.password()?)
+            .context("SSH password authentication failed")?;
+        Ok(sess)
     }
 }
 

@@ -15,6 +15,7 @@ pub mod ldap;
 pub mod logging;
 pub mod new_entity;
 pub mod operations;
+pub mod quota;
 pub mod slurm;
 pub mod ssh;
 pub mod util;

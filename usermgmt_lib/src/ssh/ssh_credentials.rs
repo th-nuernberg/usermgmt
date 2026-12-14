@@ -8,6 +8,9 @@ use super::{SshKeyPair, SshPublicKeySuggestion};
 pub trait SshCredentials: Clone {
     fn username(&self) -> AppResult<&str>;
     fn password(&self) -> AppResult<&str>;
+    fn key_passphrase(&self) -> AppResult<&str> {
+        self.password()
+    }
     fn ssh_paths_pair_key(&self) -> Option<&SshKeyPair>;
     /// Determines which key from the parameter `_many_keys` to use for a ssh connection.
     fn auth_agent_resolve(&self, _many_keys: Vec<SshPublicKeySuggestion>) -> AppResult<usize> {

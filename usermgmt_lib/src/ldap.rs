@@ -37,8 +37,8 @@ where
     T: LdapCredential,
 {
     let mut ldap = LdapConn::new(ldap_config.ldap_server())?;
-    let _ = ldap
-        .simple_bind(ldap_config.bind(), ldap_config.password()?)
+    ldap.simple_bind(ldap_config.bind(), ldap_config.password()?)
+        .and_then(|result| result.success())
         .with_context(|| {
             format!(
                 "Failed to establish ldap connection via the bind {}",
@@ -237,6 +237,49 @@ where
     })?;
 
     info!("Successfully modified user {} in LDAP", modifiable.username);
+    Ok(())
+}
+
+pub(crate) fn show_user(
+    user: &crate::cli::LoginName,
+    session: &mut LdapSession<impl LdapCredential>,
+) -> AppResult {
+    const ATTRS: &[&str] = &[
+        "uid",
+        "uidNumber",
+        "gidNumber",
+        "givenName",
+        "sn",
+        "mail",
+        "homeDirectory",
+        "loginShell",
+        "slurmDefaultQos",
+        "slurmQos",
+        "createdAt",
+    ];
+    let (mut entries, _) = session.action(|ldap, config| {
+        Ok(ldap
+            .search(
+                config.base(),
+                Scope::OneLevel,
+                &format!("(uid={user})"),
+                ATTRS,
+            )?
+            .success()?)
+    })?;
+    if entries.len() > 1 {
+        bail!("Multiple LDAP entries for {user}");
+    }
+    let entry = entries
+        .pop()
+        .with_context(|| format!("No LDAP entry for {user}"))?;
+    let attrs = SearchEntry::construct(entry).attrs;
+    println!("LDAP:");
+    for &name in ATTRS {
+        if let Some(values) = attrs.get(name) {
+            println!("  {name}: {}", values.join(", "));
+        }
+    }
     Ok(())
 }
 

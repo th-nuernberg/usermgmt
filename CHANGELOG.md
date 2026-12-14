@@ -10,7 +10,10 @@ Changelog for binary "usermgmt" and library "usermgmt_lib".
 
 ### Added
 
-Nothing
+- `show USER` displays LDAP details, Slurm associations and live storage quotas.
+- `quota USER [TARGET]` shows usage or updates both limits on a verified storage mount.
+- The Unix CLI accepts `LDAP_PASSWORD` in a private `.env`. `modify --ldap false` skips LDAP prompts.
+- The CLI uses the configured SSH username and key without prompting for a login password first.
 
 ## [0.1.0] - 2022-06-20
 

@@ -6,7 +6,7 @@ mod on_which_system;
 
 use clap::{Args, Parser, Subcommand};
 use const_format::concatcp;
-use derive_more::Into;
+use derive_more::{AsRef, Display, Into};
 
 use crate::prelude::*;
 use crate::util::TrimmedNonEmptyText;
@@ -32,9 +32,9 @@ pub const fn long_about() -> &'static str {
 #[derive(Parser, Debug)]
 #[clap(author = "Authors: dwgnr and BoolPurist", version = env!("CARGO_PKG_VERSION"),
             about = long_about(), long_about = Some(long_about()))]
-/// Add, delete, or modify users in LDAP and Slurm simultaneously
+/// Manage users and storage quotas.
 pub struct GeneralArgs {
-    /// Operation to perform on the user. Either add, delete or modify.
+    /// Operation to perform.
     #[clap(subcommand)]
     pub command: Commands,
     #[arg(long)]
@@ -71,6 +71,30 @@ pub enum Commands {
         #[command(flatten)]
         on_which_sys: OnWhichSystemCli,
     },
+    /// Show one user's LDAP details, Slurm associations and live storage quotas.
+    #[clap(visible_alias = "s")]
+    Show {
+        user: LoginName,
+        #[command(flatten)]
+        on_which_sys: OnWhichSystemCli,
+    },
+    /// Read live quotas, or set both storage limits on one target over SSH.
+    #[clap(visible_alias = "q")]
+    Quota {
+        user: LoginName,
+        /// home or a configured NFS name (e.g. nfs, nfs1, nfs2). Omit to read all.
+        #[arg(value_parser = trimmed_non_empty)]
+        target: Option<TrimmedNonEmptyText>,
+        /// Soft limit in KiB or with K/M/G/T suffix. 0 disables this limit.
+        #[arg(long, requires_all = ["target", "hard"], value_parser = crate::quota::parse_limit)]
+        soft: Option<u64>,
+        /// Hard limit in KiB or with K/M/G/T suffix. 0 disables this limit.
+        #[arg(long, requires_all = ["target", "soft"], value_parser = crate::quota::parse_limit)]
+        hard: Option<u64>,
+        /// SSH key pair path, overriding ssh_key_path in conf.toml.
+        #[arg(long)]
+        ssh_path: Option<PathBuf>,
+    },
     /// List users in Slurm and/or LDAP
     #[clap(visible_alias = "l")]
     List {
@@ -83,6 +107,27 @@ pub enum Commands {
     #[clap(visible_alias = "gc")]
     /// Prints a default configuration (conf.toml) to stdout.
     GenerateConfig,
+}
+
+/// An exact account name usable in an LDAP filter, sacctmgr and remote commands.
+#[derive(Clone, Debug, Display, AsRef)]
+pub struct LoginName(String);
+
+impl std::str::FromStr for LoginName {
+    type Err = AppError;
+
+    fn from_str(value: &str) -> AppResult<Self> {
+        let name = value.trim();
+        if name.is_empty()
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-@".contains(&b))
+        {
+            bail!("Expected a login name, e.g. teststaff123");
+        }
+        Ok(Self(name.to_owned()))
+    }
 }
 
 /// Defines options for modifying a user
@@ -180,4 +225,31 @@ impl CommonUserFields {
 pub fn trimmed_non_empty(s: &str) -> AppResult<TrimmedNonEmptyText> {
     let to_validate = TrimmedNonEmptyText::try_from(s)?;
     Ok(to_validate)
+}
+
+#[cfg(test)]
+mod testing {
+    use super::*;
+
+    #[test]
+    fn quota_writes_require_target_and_both_limits() {
+        for args in [
+            "quota alice --soft 1G --hard 2G",
+            "quota alice home --soft 1G",
+            "quota alice nfs1 --hard 2G",
+            "quota alice nfs2 --soft 100G --hard 1.5T",
+        ] {
+            let args = std::iter::once("usermgmt").chain(args.split_whitespace());
+            assert!(GeneralArgs::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn lookups_accept_only_single_login_names() {
+        for command in ["show", "quota"] {
+            for name in [" ", "a b", "a;id", "a*", "a)(uid=*", "-a", "$(id)"] {
+                assert!(GeneralArgs::try_parse_from(["usermgmt", command, "--", name]).is_err());
+            }
+        }
+    }
 }

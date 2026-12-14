@@ -53,11 +53,11 @@ fn from_username(value: SlurmSubCommand, username: String) -> Vec<String> {
             } else {
                 Vec::new()
             };
-            command.extend_from_slice(&[
-                SUB_COMMAND_SHOW.into(),
-                ASSOCIATION.into(),
-                format!("format={}%30,{},{},{}%80", USER, ACCOUNT, DEFAULT_QOS, QOS),
-            ]);
+            command.extend([SUB_COMMAND_SHOW.into(), ASSOCIATION.into()]);
+            if !username.is_empty() {
+                command.extend(["where".into(), format!("{USER}={username}")]);
+            }
+            command.push(format!("format={USER}%30,{ACCOUNT},{DEFAULT_QOS},{QOS}%80"));
             command
         }
     }
@@ -82,6 +82,13 @@ impl CommandBuilder {
         Self::new_inner(
             Default::default(),
             vec![SlurmSubCommand::Show { parseable }],
+        )
+    }
+
+    pub fn new_show_user(user: &crate::cli::LoginName) -> Self {
+        Self::new_inner(
+            user.to_string(),
+            vec![SlurmSubCommand::Show { parseable: true }],
         )
     }
 

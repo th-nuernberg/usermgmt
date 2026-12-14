@@ -111,6 +111,10 @@ where
         return Ok(());
     }
 
+    if config.nfs_root_dir.len() != config.nfs_host.len() {
+        anyhow::bail!("nfs_host and nfs_root_dir must have the same length");
+    }
+
     let mut detected_errors =
         ResultAccumulator::new("Errors during NFS directory deletion occurred".to_owned());
     for i in 0..config.nfs_host.len() {
@@ -261,6 +265,7 @@ where
                     &config.quota_softlimit,
                     &config.quota_hardlimit,
                     &config.filesystem,
+                    &directory,
                 )?;
             }
             quota_exit_codes.push(quota_exit_code);
@@ -325,14 +330,23 @@ where
         warn!("Hard-/softlimit and/or filesystem for quota isn't properly configured. Refusing to set user quota based on these values. Please check your conf.toml");
     }
 
+    let hosts = config.nfs_host.len();
+    if config.nfs_root_dir.len() != hosts {
+        anyhow::bail!("nfs_host and nfs_root_dir must have the same length");
+    }
+    if can_set_quota
+        && (config.nfs_filesystem.len() != hosts
+            || config.quota_nfs_softlimit.len() != hosts
+            || config.quota_nfs_hardlimit.len() != hosts)
+    {
+        anyhow::bail!("Each NFS host needs a filesystem, soft limit and hard limit");
+    }
+
     let mut detected_errors =
         ResultAccumulator::new("Errors during NFS directory creation occurred!".to_owned());
     for i in 0..config.nfs_host.len() {
         let current_nfs_host = &config.nfs_host[i];
         let current_nfs_root_dir = &config.nfs_root_dir[i];
-        let current_quota_nfs_softlimit = &config.quota_nfs_softlimit[i];
-        let current_nfs_quota_nfs_hardlimit = &config.quota_nfs_hardlimit[i];
-        let current_nfs_filesystem = &config.nfs_filesystem[i];
 
         info!("Connecting to NFS host {}", current_nfs_host);
         let sess = SshConnection::new(current_nfs_host, config, credentials.clone());
@@ -380,9 +394,10 @@ where
             let (quota_exit_code, _) = set_quota(
                 &sess,
                 entity.username.as_ref(),
-                current_quota_nfs_softlimit,
-                current_nfs_quota_nfs_hardlimit,
-                current_nfs_filesystem,
+                &config.quota_nfs_softlimit[i],
+                &config.quota_nfs_hardlimit[i],
+                &config.nfs_filesystem[i],
+                &directory,
             )?;
 
             detected_errors.add_err_if_false(
@@ -470,6 +485,7 @@ where
             &config.quota_home_softlimit,
             &config.quota_home_hardlimit,
             &config.home_filesystem,
+            &directory,
         )?;
         detected_errors.add_err_if_false(
             quota_exit_code == 0,
@@ -491,8 +507,8 @@ where
 {
     debug!("Making directory {}", directory);
 
-    let cmd = format!("sudo mkdir -p {directory}");
-    ssh::run_remote_command(sess, &cmd)
+    ssh::validate_argument(directory)?;
+    sess.exec_sudo(&format!("mkdir -p -- '{directory}'"))
 }
 
 fn delete_directory<C>(sess: &SshConnection<C>, directory: &str) -> AppResult<(i32, String)>
@@ -501,8 +517,8 @@ where
 {
     debug!("Deleting directory {}", directory);
 
-    let cmd = format!("sudo rm -r {directory}");
-    ssh::run_remote_command(sess, &cmd)
+    ssh::validate_argument(directory)?;
+    sess.exec_sudo(&format!("rm -r -- '{directory}'"))
 }
 
 fn make_home_directory<C>(sess: &SshConnection<C>, username: &str) -> AppResult<(i32, String)>
@@ -511,8 +527,8 @@ where
 {
     debug!("Making home directory using the mkhomedir_helper utility");
 
-    let cmd = format!("sudo mkhomedir_helper {username}");
-    ssh::run_remote_command(sess, &cmd)
+    ssh::validate_argument(username)?;
+    sess.exec_sudo(&format!("mkhomedir_helper '{username}'"))
 }
 
 fn change_ownership<C>(
@@ -526,8 +542,10 @@ where
 {
     debug!("Changing ownership for directory {}", directory);
 
-    let cmd = format!("sudo chown {username}:{group} {directory}");
-    ssh::run_remote_command(sess, &cmd)
+    ssh::validate_argument(username)?;
+    ssh::validate_argument(group)?;
+    ssh::validate_argument(directory)?;
+    sess.exec_sudo(&format!("chown -- '{username}:{group}' '{directory}'"))
 }
 
 fn set_quota<C>(
@@ -536,6 +554,7 @@ fn set_quota<C>(
     softlimit: &str,
     hardlimit: &str,
     filesystem: &str,
+    directory: &str,
 ) -> AppResult<(i32, String)>
 where
     C: SshCredentials,
@@ -545,7 +564,12 @@ where
         username, filesystem
     );
 
-    let cmd = format!("sudo setquota -u {username} {softlimit} {hardlimit} 0 0 {filesystem}");
+    let blocks = (
+        crate::quota::parse_limit(softlimit)?,
+        crate::quota::parse_limit(hardlimit)?,
+    );
+    crate::quota::mounted_device(sess, filesystem, directory)?;
+    let cmd = crate::quota::set_command(username, blocks, (0, 0), filesystem)?;
 
-    ssh::run_remote_command(sess, &cmd)
+    sess.exec_sudo(&cmd)
 }

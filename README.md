@@ -49,8 +49,9 @@ You need to point to the `sacctmgr` binary location in the `/etc/usermgmt/conf.t
 ### Directory Management
 
 The application relies on SSH and common commands such as `mkdir` and `setquota` to be available on each target node. 
-During execution of the directory management module, you will be prompted for a username and password to establish SSH connections with. 
-Note that the provided username and password must be the same on all nodes you want to manage directories for. 
+The CLI uses `default_ssh_user` and tries the SSH agent (if enabled) and `ssh_key_path`
+before asking for a login password. An encrypted key may require its own passphrase.
+Credentials are shared across nodes for one invocation.
 
 Also make sure that the user can execute the following commands using sudo privileges **without password** (interactive password prompts via SSH are a bit of a hassle):
 
@@ -199,6 +200,14 @@ However, you can use the `generate-config` command to generate a default configu
 usermgmt generate-config > /home/foo/conf.toml
 ```
 
+### Optional LDAP password (Unix CLI)
+
+For `add`, `modify` and `delete`, set `LDAP_PASSWORD='…'` in a private `.env` beside
+your personal `conf.toml` (Linux: `${XDG_CONFIG_HOME:-$HOME/.config}/usermgmt`).
+This uses `ldap_default_user` if set. Omit the password to keep the prompt.
+The password is plaintext: use a protected LDAP connection, `chmod 600 .env` and
+never share or commit it. The CLI rejects symlinks and profiles writable by others.
+
 ### Content of Configuration File
 
 The `conf.toml` file looks as follows:
@@ -300,8 +309,7 @@ ldap_readonly_user_prefix = "read_only_uid"
 # Is optional and can be omitted.
 # The resulting ldap path for logging is: {ldap_bind_prefix}=<ldap_user_name>,[ldap_bind_prefix,][ldap_domain_components] 
 ldap_readonly_bind = "ou=readonly,ou=realm"
-# Default user for SSH login during directory management. 
-# You can always enter a different username during application runtime
+# SSH login for all nodes. Set to '' to prompt for the username.
 default_ssh_user = 'serveradmin'
 # Hostname of the server that provides the home directories
 # Assumes that a single host is responsible for home directories 
@@ -380,6 +388,29 @@ usermgmt modify teststaff123 --firstname Martha --mail bla@blubb.de --default-qo
 # Delete user
 usermgmt delete teststaff123
 ```
+
+### Inspecting a user and managing quotas
+
+```bash
+usermgmt show teststaff123
+usermgmt quota teststaff123
+usermgmt quota teststaff123 nfs2 --soft 900G --hard 1T
+```
+
+`show` follows `--ldap`, `--slurm` and `--dirs` (quotas). `quota` reads all configured
+targets or just the named one. Percentages refer to the soft limit. Use `NO_COLOR=1`
+for plain output or `RUST_LOG=debug` for diagnostics.
+
+`home` uses `home_host` and `home_filesystem`. For NFS, keep `nfs_names` (e.g.
+`['nfs', 'nfs1', 'nfs2']`), `nfs_host`, `nfs_root_dir` and `nfs_filesystem` in matching
+order. Without `nfs_names`, the CLI uses the short hostname or, for IPs, the `nfs`/`nfsN`
+mount path component if available, otherwise the address. It never guesses by list position.
+Also extend `quota_nfs_softlimit` and `quota_nfs_hardlimit` for new accounts.
+
+Updates require one target and both limits (KiB or whole `K`, `M`, `G`, `T`; `0` disables
+a limit). The CLI checks the mount on the storage server, preserves inode limits and
+verifies the change. Reading another user's quota requires passwordless sudo for
+`/usr/bin/quota`; updates require it for `/usr/sbin/setquota`.
 
 ### Adding Users
 
@@ -462,8 +493,7 @@ This integrates with the macOS keychain and ensures the key is added automatical
 The log-level can be changed using the `RUST_LOG` environment variable. 
 Available log-levels are *error*, *warn*, *info*, *debug*, and *trace*. 
 *Error* represents the highest-priority log messages and *trace* the lowest. 
-The default log-level is *info* during production. During development the default is debug. 
-You'll receive the most verbose output when you set it to *debug*. 
+`quota` and `show` default to *error*. Other commands default to *info* in release builds and *debug* in development builds.
 
 ```bash
 # Delete user with log-level debug
@@ -487,8 +517,9 @@ You can check available users and their admin level via `sacctmgr list user`.
 
 The admin level of a user can be set via `sacctmgr modify user name=<username> set adminlevel=Admin`.
 
-When you attempt LDAP operations, you will be prompted for a username and a password. 
-Make sure the user has sufficient rights to add, modify, and delete entities in LDAP. 
+With LDAP enabled, `add`, `modify` and `delete` prompt for LDAP credentials if no personal
+`LDAP_PASSWORD` is set. `show` and `list` use `ldap_readonly_user` and `ldap_readonly_pw`
+and prompt only for missing values. `quota` never uses LDAP.
 
 ## External Dependencies
 
