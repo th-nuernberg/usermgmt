@@ -91,6 +91,31 @@ where
     Ok(())
 }
 
+pub(crate) fn show_user(
+    user: &crate::cli::LoginName,
+    config: &MgmtConfig,
+    session: &SshConnection<impl SshCredentials>,
+) -> AppResult {
+    let output = run_slurm_action(CommandBuilder::new_show_user(user), config, session)?;
+    let listing = ListedUser::new(&output).context("Empty response from sacctmgr")?;
+    let mut found = false;
+    for row in listing.fields() {
+        if let [name, account, default_qos, qos] = row {
+            if name == user.as_ref() {
+                if !found {
+                    println!("Slurm:");
+                    found = true;
+                }
+                println!("  Account: {account}  Default QoS: {default_qos}  QoS: {qos}");
+            }
+        }
+    }
+    if !found {
+        anyhow::bail!("No Slurm association for {user}");
+    }
+    Ok(())
+}
+
 /// Lists all users in slurm database
 ///
 /// # Errors

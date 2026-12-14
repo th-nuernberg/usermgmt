@@ -1,5 +1,6 @@
 use log::info;
-use once_cell::sync::OnceCell;
+use once_cell::unsync::OnceCell;
+use std::rc::Rc;
 use usermgmt_lib::cli::OptFilePath;
 use usermgmt_lib::prelude::*;
 
@@ -12,14 +13,12 @@ use usermgmt_lib::{
 
 use crate::user_input;
 
-#[derive(Debug, Clone)]
-/// Username are retrieved by a terminal prompt or by a default one if provided in the
-/// configuration.
-/// Password are retrieved by a terminal prompt.
+/// Share prompts across nodes, keeping local key passphrases separate from login passwords.
+#[derive(Clone)]
 pub struct CliSshCredential {
-    default_ssh_user: String,
-    username: OnceCell<String>,
-    password: OnceCell<String>,
+    username: Rc<OnceCell<String>>,
+    password: Rc<OnceCell<String>>,
+    key_passphrase: Rc<OnceCell<String>>,
     ssh_key_path: Option<SshKeyPair>,
 }
 
@@ -30,44 +29,45 @@ impl CliSshCredential {
             .cloned()
             .or_else(|| config.ssh_key_path.clone())
             .map(SshKeyPair::from_one_path);
+        let username = config.default_ssh_user.trim();
         Self {
-            username: Default::default(),
+            username: Rc::new(if username.is_empty() {
+                OnceCell::new()
+            } else {
+                OnceCell::with_value(username.to_owned())
+            }),
             password: Default::default(),
-            default_ssh_user: config.default_ssh_user.clone(),
+            key_passphrase: Default::default(),
             ssh_key_path,
         }
     }
 }
 
 impl SshCredentials for CliSshCredential {
-    /// Returns given username of user or the default username if the user has not provided a username
-    ///
-    /// # Errors
-    ///
-    /// - If the terminal prompt fails. See [`user_input::ask_for_line_from_user_over_term`].
     fn username(&self) -> AppResult<&str> {
-        let username = self.username.get_or_try_init(|| {
-            user_input::ask_for_line_from_user_over_term(
-                "Enter your SSH username",
-                Some(self.default_ssh_user.as_str()),
-            )
-        })?;
-
-        Ok(username)
+        self.username
+            .get_or_try_init(|| {
+                user_input::ask_for_line_from_user_over_term("Enter your SSH username:", None)
+            })
+            .map(String::as_str)
     }
 
-    /// Password is provided by a terminal prompt.
-    ///
-    /// # Errors
-    ///
-    /// - If the terminal prompt fails. See [`user_input::cli_ask_for_password`].
     fn password(&self) -> AppResult<&str> {
-        let password = self.password.get_or_try_init(|| {
-            let from_prompt = user_input::cli_ask_for_password("Enter your SSH password (leave empty and press enter to attempt key authentication): ")?;
-            Ok::<String, AppError>(from_prompt.unwrap_or_default())
-        })?;
+        self.password
+            .get_or_try_init(|| {
+                user_input::cli_ask_for_password("Enter your SSH password: ")?
+                    .context("No SSH password provided")
+            })
+            .map(String::as_str)
+    }
 
-        Ok(password)
+    fn key_passphrase(&self) -> AppResult<&str> {
+        self.key_passphrase
+            .get_or_try_init(|| {
+                rpassword::prompt_password("Enter SSH key passphrase: ")
+                    .context("Could not read SSH key passphrase")
+            })
+            .map(String::as_str)
     }
 
     /// # Errors

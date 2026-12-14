@@ -1,12 +1,13 @@
 use log::info;
 
 use crate::{
-    cli::{OnWhichSystem, UserToAdd},
+    cli::{LoginName, OnWhichSystem, UserToAdd},
     config::MgmtConfig,
     dir,
     ldap::{self, text_list_output, LdapCredential, LdapSession},
-    slurm,
+    quota, slurm,
     ssh::{SshConnection, SshCredentials},
+    util::ResultAccumulator,
     AppResult, ChangesToUser, NewEntity,
 };
 
@@ -32,7 +33,7 @@ where
     perform_action_on_context(
         on_which_sys,
         config,
-        ldap_credentials.clone(),
+        ldap_credentials,
         &ssh_credentials,
         |session| ldap::add_ldap_user(&entity, config, session),
         |ssh_con| slurm::add_slurm_user(&entity, config, ssh_con),
@@ -63,7 +64,7 @@ where
     perform_action_on_context(
         on_which_sys,
         config,
-        ldap_credentials.clone(),
+        ldap_credentials,
         &credentials,
         |ldap_session| ldap::delete_ldap_user(user, ldap_session),
         |ssh_connection| slurm::delete_slurm_user(user, config, ssh_connection),
@@ -104,6 +105,41 @@ where
     Ok(())
 }
 
+/// Report each selected source even if the account is missing from another one.
+pub fn show_user(
+    user: &LoginName,
+    systems: &OnWhichSystem,
+    config: &MgmtConfig,
+    ldap_credentials: impl LdapCredential,
+    ssh_credentials: &impl SshCredentials,
+) -> AppResult {
+    if !systems.ldap() && !systems.slurm() && !systems.dirs() {
+        anyhow::bail!("Select at least one of --ldap true, --slurm true or --dirs true");
+    }
+
+    println!("User: {user}");
+    let mut errors = ResultAccumulator::new(format!("Incomplete details for {user}"));
+    if systems.ldap() {
+        let result = LdapSession::from_ldap_readonly_config(config, ldap_credentials)
+            .and_then(|mut session| ldap::show_user(user, &mut session));
+        if let Err(error) = result {
+            errors.add_err(format!("LDAP: {error:#}"));
+        }
+    }
+    if systems.slurm() {
+        let session = SshConnection::from_head_node(config, ssh_credentials.clone());
+        if let Err(error) = slurm::show_user(user, config, &session) {
+            errors.add_err(format!("Slurm: {error:#}"));
+        }
+    }
+    if systems.dirs() {
+        if let Err(error) = quota::user_quota(user, None, None, config, ssh_credentials) {
+            errors.add_err(format!("Quotas: {error:#}"));
+        }
+    }
+    errors.into()
+}
+
 /// # Errors
 ///
 /// - When listing users fails. See [`perform_action_on_context`].
@@ -123,7 +159,7 @@ where
     perform_action_context_no_dirs(
         on_which_sys,
         config,
-        ldap_credentials.clone(),
+        ldap_credentials,
         &credentials,
         true,
         |ldap_session| {
@@ -208,17 +244,22 @@ where
     C: SshCredentials,
 {
     let ssh_session = SshConnection::from_head_node(config, ssh_credentials.clone());
-    let mut ldap_session = if readonly {
-        LdapSession::from_ldap_readonly_config(config, ldap_credentials)?
-    } else {
-        LdapSession::new(config, ldap_credentials)?
-    };
+    let ldap_session = on_which_sys
+        .ldap()
+        .then(|| {
+            if readonly {
+                LdapSession::from_ldap_readonly_config(config, ldap_credentials)
+            } else {
+                LdapSession::new(config, ldap_credentials)
+            }
+        })
+        .transpose()?;
 
     if on_which_sys.slurm() {
         ssh_session.establish_connection()?;
     }
 
-    if on_which_sys.ldap() {
+    if let Some(mut ldap_session) = ldap_session {
         ldap_session.establish_connection()?;
         on_ldap_action(&mut ldap_session)?;
     }

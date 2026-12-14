@@ -5,3 +5,5 @@ conf_thn.toml
 .DS_Store
 *.pdf
 *.log
+.env
+.env.*
